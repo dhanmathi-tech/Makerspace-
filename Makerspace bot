@@ -1,0 +1,244 @@
+/*
+  PROJECT: AUTO-STABILIZED WIRELESS RACING BOT
+
+  Components:
+  1. Arduino Nano
+  2. MPU6050 Gyroscope
+  3. RC Receiver
+  4. Two BTS7960 Motor Drivers
+  5. Two DC Motors
+
+  Function:
+  Gyroscope-assisted steering control
+*/
+
+#include <Wire.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+
+Adafruit_MPU6050 mpu;
+
+// RC receiver pins
+const int THROTTLE_PIN = 2;
+const int STEERING_PIN = 3;
+
+// Left BTS7960 pins
+const int L_RPWM = 5;
+const int L_LPWM = 6;
+const int L_REN = 7;
+const int L_LEN = 8;
+
+// Right BTS7960 pins
+const int R_RPWM = 9;
+const int R_LPWM = 10;
+const int R_REN = 11;
+const int R_LEN = 12;
+
+const int RC_MIN = 1000;
+const int RC_MID = 1500;
+const int RC_MAX = 2000;
+
+const int DEAD_BAND = 35;
+const int MAX_PWM = 150;
+
+const float MAX_YAW_RATE = 70.0;
+const float KP = 0.6;
+
+float gyroOffset = 0;
+float filteredYaw = 0;
+
+int readReceiver(int pin) {
+  unsigned long pulse = pulseIn(pin, HIGH, 25000);
+
+  if (pulse < 900 || pulse > 2100) {
+    return 0;
+  }
+
+  return (int)pulse;
+}
+
+int convertRC(int value) {
+  value = constrain(value, RC_MIN, RC_MAX);
+
+  if (abs(value - RC_MID) <= DEAD_BAND) {
+    return 0;
+  }
+
+  return map(value, RC_MIN, RC_MAX, -255, 255);
+}
+
+void stopMotors() {
+  analogWrite(L_RPWM, 0);
+  analogWrite(L_LPWM, 0);
+
+  analogWrite(R_RPWM, 0);
+  analogWrite(R_LPWM, 0);
+}
+
+void setMotor(int speed, int rpwm, int lpwm) {
+  speed = constrain(speed, -255, 255);
+
+  if (abs(speed) < 8) {
+    analogWrite(rpwm, 0);
+    analogWrite(lpwm, 0);
+  }
+  else if (speed > 0) {
+    analogWrite(rpwm, speed);
+    analogWrite(lpwm, 0);
+  }
+  else {
+    analogWrite(rpwm, 0);
+    analogWrite(lpwm, -speed);
+  }
+}
+
+void calibrateGyro() {
+  float total = 0;
+
+  Serial.println("Keep the bot stationary.");
+  Serial.println("Calibrating MPU6050...");
+
+  for (int i = 0; i < 500; i++) {
+    sensors_event_t acceleration;
+    sensors_event_t gyro;
+    sensors_event_t temperature;
+
+    mpu.getEvent(
+      &acceleration,
+      &gyro,
+      &temperature
+    );
+
+    total += gyro.gyro.z * 57.2958;
+
+    delay(5);
+  }
+
+  gyroOffset = total / 500.0;
+
+  Serial.println("Gyroscope calibration completed.");
+}
+
+float readGyro() {
+  sensors_event_t acceleration;
+  sensors_event_t gyro;
+  sensors_event_t temperature;
+
+  mpu.getEvent(
+    &acceleration,
+    &gyro,
+    &temperature
+  );
+
+  float rawYaw = gyro.gyro.z * 57.2958;
+  rawYaw -= gyroOffset;
+
+  filteredYaw =
+    0.25 * rawYaw +
+    0.75 * filteredYaw;
+
+  return filteredYaw;
+}
+
+void setup() {
+  Serial.begin(115200);
+  Wire.begin();
+
+  pinMode(THROTTLE_PIN, INPUT);
+  pinMode(STEERING_PIN, INPUT);
+
+  pinMode(L_RPWM, OUTPUT);
+  pinMode(L_LPWM, OUTPUT);
+  pinMode(L_REN, OUTPUT);
+  pinMode(L_LEN, OUTPUT);
+
+  pinMode(R_RPWM, OUTPUT);
+  pinMode(R_LPWM, OUTPUT);
+  pinMode(R_REN, OUTPUT);
+  pinMode(R_LEN, OUTPUT);
+
+  stopMotors();
+
+  digitalWrite(L_REN, HIGH);
+  digitalWrite(L_LEN, HIGH);
+
+  digitalWrite(R_REN, HIGH);
+  digitalWrite(R_LEN, HIGH);
+
+  if (!mpu.begin()) {
+    Serial.println("MPU6050 NOT DETECTED!");
+
+    while (true) {
+      stopMotors();
+      delay(250);
+    }
+  }
+
+  mpu.setGyroRange(MPU6050_RANGE_500_DEG);
+  mpu.setAccelerometerRange(MPU6050_RANGE_4_G);
+  mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+
+  calibrateGyro();
+
+  Serial.println("Wireless Racing Bot Ready!");
+}
+
+void loop() {
+  int throttlePulse = readReceiver(THROTTLE_PIN);
+  int steeringPulse = readReceiver(STEERING_PIN);
+
+  // Receiver signal fail-safe
+  if (throttlePulse < 900 ||
+      steeringPulse < 900) {
+
+    stopMotors();
+
+    Serial.println("RC SIGNAL LOST!");
+    return;
+  }
+
+  int throttle = convertRC(throttlePulse);
+  int steering = convertRC(steeringPulse);
+
+  float measuredYaw = readGyro();
+
+  float targetYaw =
+    (steering / 255.0) * MAX_YAW_RATE;
+
+  float error = targetYaw - measuredYaw;
+
+  int correction = constrain(
+    (int)(KP * error),
+    -70,
+    70
+  );
+
+  int leftSpeed = throttle - correction;
+  int rightSpeed = throttle + correction;
+
+  leftSpeed = constrain(
+    leftSpeed,
+    -MAX_PWM,
+    MAX_PWM
+  );
+
+  rightSpeed = constrain(
+    rightSpeed,
+    -MAX_PWM,
+    MAX_PWM
+  );
+
+  setMotor(leftSpeed, L_RPWM, L_LPWM);
+  setMotor(rightSpeed, R_RPWM, R_LPWM);
+
+  Serial.print("Gyro: ");
+  Serial.print(measuredYaw);
+
+  Serial.print(" | Left Motor: ");
+  Serial.print(leftSpeed);
+
+  Serial.print(" | Right Motor: ");
+  Serial.println(rightSpeed);
+
+  delay(10);
+}
